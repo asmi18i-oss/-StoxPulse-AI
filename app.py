@@ -3,15 +3,13 @@ import warnings
 from datetime import datetime, timezone, timedelta, time as dt_time
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
 from sklearn.ensemble import RandomForestClassifier
 
 warnings.filterwarnings("ignore")
 
-# ================= IST TIME HELPER (NO PYTZ NEEDED) =================
+# ================= IST TIME HELPER (STANDARD PYTHON) =================
 IST = timezone(timedelta(hours=5, minutes=30))
 
 def now_ist():
@@ -19,7 +17,7 @@ def now_ist():
 
 # ================= PAGE CONFIG =================
 st.set_page_config(
-    page_title="StoxPulse AI — Pro Algo & Chart Terminal",
+    page_title="StoxPulse AI — Pro Algo Terminal",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="collapsed"
@@ -56,7 +54,6 @@ st.markdown("""
         border: 1px solid rgba(255,255,255,0.12);
         margin-bottom: 10px;
     }
-    .kpi-blue { background: linear-gradient(145deg, #0c4a6e, #0f172a); border-color: #0284c7; }
     .kpi-purple { background: linear-gradient(145deg, #3b0764, #0f172a); border-color: #9333ea; }
     .kpi-green { background: linear-gradient(145deg, #064e3b, #0f172a); border-color: #10b981; }
     .kpi-red { background: linear-gradient(145deg, #4c0519, #0f172a); border-color: #f43f5e; }
@@ -117,7 +114,7 @@ selected_stocks = st.sidebar.multiselect(
     default=["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "SBIN.NS", "BHARTIARTL.NS"]
 )
 
-# ================= BUILT-IN TECHNICAL INDICATORS (NO EXTERNAL TA LIB NEEDED) =================
+# ================= BUILT-IN TECHNICAL INDICATORS =================
 def compute_indicators(df):
     close = df["Close"]
     high = df["High"]
@@ -291,7 +288,7 @@ mkt_ok, mkt_label = is_market_open()
 st.markdown(f"""
 <div class="pro-banner">
     <div class="pro-title">⚡ STOXPULSE AI — ALGO & CHART TERMINAL</div>
-    <div class="pro-sub">15m Neural Intraday Screener • Live Candlesticks • Strategy Backtester • {mkt_label} • {now_str}</div>
+    <div class="pro-sub">15m Neural Intraday Screener • Live Charts • Strategy Backtester • {mkt_label} • {now_str}</div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -390,7 +387,7 @@ if order_triggered:
 # ================= 3 PRO TABS =================
 tab1, tab2, tab3 = st.tabs([
     "⚡ Live Algo & P&L",
-    "🕯️ Candlestick Chart",
+    "📈 Price & Indicator Charts",
     "🧠 AI Backtest & Analysis"
 ])
 
@@ -436,76 +433,44 @@ with tab1:
         st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
 
 with tab2:
-    st.subheader("🕯️ Interactive 15m Candlestick Chart Terminal")
+    st.subheader("📈 Live 15m Price, EMA, VWAP & RSI Charts")
     if stock_cache:
-        c1, c2, c3 = st.columns([2, 1, 2])
+        c1, c2 = st.columns([2, 1])
         chart_sym = c1.selectbox("Select Stock", list(stock_cache.keys()), format_func=lambda x: x.replace(".NS", ""))
         candle_count = c2.selectbox("Candles", [40, 75, 120, 200], index=1)
-        overlays = c3.multiselect(
-            "Overlays",
-            ["EMA 9 & 21", "VWAP", "Bollinger Bands", "AI SL/Target Lines"],
-            default=["EMA 9 & 21", "VWAP", "AI SL/Target Lines"]
-        )
 
         cdata = stock_cache[chart_sym]
         df_c = cdata["df"].tail(candle_count).copy()
-        df_c["TimeStr"] = df_c.index.strftime("%d %b %H:%M")
 
-        fig = make_subplots(
-            rows=3, cols=1, shared_xaxes=True,
-            vertical_spacing=0.04,
-            row_heights=[0.62, 0.18, 0.20],
-            subplot_titles=(f"{chart_sym.replace('.NS', '')} — 15m Price Action", "Volume", "RSI (14)")
-        )
+        # AI Entry / SL / Target Metrics
+        curr_p = cdata["price"]
+        atr_v = cdata["atr"]
+        if cdata["pred"] == 1:
+            side_txt = "🟢 AI BUY SETUP"
+            tgt_l = curr_p + 3.0 * atr_v
+            sl_l = curr_p - 1.5 * atr_v
+        else:
+            side_txt = "🔴 AI SELL SETUP"
+            tgt_l = curr_p - 3.0 * atr_v
+            sl_l = curr_p + 1.5 * atr_v
 
-        fig.add_trace(go.Candlestick(
-            x=df_c["TimeStr"],
-            open=df_c["Open"], high=df_c["High"], low=df_c["Low"], close=df_c["Close"],
-            increasing_line_color="#10b981", decreasing_line_color="#f43f5e",
-            name="Price"
-        ), row=1, col=1)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Signal", side_txt)
+        m2.metric("Entry Price", f"₹{curr_p:.2f}")
+        m3.metric("AI Target", f"₹{tgt_l:.2f}")
+        m4.metric("AI Stop-Loss", f"₹{sl_l:.2f}")
 
-        if "EMA 9 & 21" in overlays:
-            fig.add_trace(go.Scatter(x=df_c["TimeStr"], y=df_c["EMA_9"], line=dict(color="#38bdf8", width=1.5), name="EMA 9"), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df_c["TimeStr"], y=df_c["EMA_21"], line=dict(color="#f59e0b", width=1.5), name="EMA 21"), row=1, col=1)
+        st.markdown("#### Price vs EMA 9, EMA 21 & VWAP")
+        price_chart_df = df_c[["Close", "EMA_9", "EMA_21", "VWAP"]].copy()
+        st.line_chart(price_chart_df, color=["#38bdf8", "#10b981", "#f59e0b", "#c084fc"])
 
-        if "VWAP" in overlays:
-            fig.add_trace(go.Scatter(x=df_c["TimeStr"], y=df_c["VWAP"], line=dict(color="#c084fc", width=1.8, dash="dot"), name="VWAP"), row=1, col=1)
-
-        if "Bollinger Bands" in overlays:
-            fig.add_trace(go.Scatter(x=df_c["TimeStr"], y=df_c["BB_Upper"], line=dict(color="rgba(148,163,184,0.4)", width=1), name="BB Upper"), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df_c["TimeStr"], y=df_c["BB_Lower"], line=dict(color="rgba(148,163,184,0.4)", width=1), fill="tonexty", fillcolor="rgba(148,163,184,0.06)", name="BB Lower"), row=1, col=1)
-
-        if "AI SL/Target Lines" in overlays:
-            curr_p = cdata["price"]
-            atr_v = cdata["atr"]
-            if cdata["pred"] == 1:
-                tgt_l = curr_p + 3.0 * atr_v
-                sl_l = curr_p - 1.5 * atr_v
-            else:
-                tgt_l = curr_p - 3.0 * atr_v
-                sl_l = curr_p + 1.5 * atr_v
-            fig.add_hline(y=curr_p, line_dash="solid", line_color="#38bdf8", annotation_text=f"Entry ₹{curr_p:.1f}", row=1, col=1)
-            fig.add_hline(y=tgt_l, line_dash="dash", line_color="#10b981", annotation_text=f"Target ₹{tgt_l:.1f}", row=1, col=1)
-            fig.add_hline(y=sl_l, line_dash="dash", line_color="#f43f5e", annotation_text=f"SL ₹{sl_l:.1f}", row=1, col=1)
-
-        vol_colors = ["#10b981" if c >= o else "#f43f5e" for c, o in zip(df_c["Close"], df_c["Open"])]
-        fig.add_trace(go.Bar(x=df_c["TimeStr"], y=df_c["Volume"], marker_color=vol_colors, name="Volume"), row=2, col=1)
-
-        fig.add_trace(go.Scatter(x=df_c["TimeStr"], y=df_c["RSI"], line=dict(color="#a855f7", width=1.8), name="RSI 14"), row=3, col=1)
-        fig.add_hline(y=70, line_dash="dot", line_color="#f43f5e", row=3, col=1)
-        fig.add_hline(y=30, line_dash="dot", line_color="#10b981", row=3, col=1)
-
-        fig.update_layout(
-            height=650,
-            template="plotly_dark",
-            paper_bgcolor="#0b1120",
-            plot_bgcolor="#0f172a",
-            xaxis_rangeslider_visible=False,
-            margin=dict(l=10, r=10, t=35, b=10),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-        )
-        st.plotly_chart(fig, use_container_width=True)
+        col_v, col_r = st.columns(2)
+        with col_v:
+            st.markdown("#### Trading Volume")
+            st.bar_chart(df_c[["Volume"]], color="#0284c7")
+        with col_r:
+            st.markdown("#### RSI (14) Momentum")
+            st.line_chart(df_c[["RSI"]], color="#a855f7")
 
 with tab3:
     st.subheader("🧠 AI Strategy Backtest & Technical Breakdown")
@@ -531,7 +496,7 @@ with tab3:
             else:
                 losses += 1
                 cum_pnl -= (1.5 * atr_val) * q
-            eq_curve.append({"Time": idx.strftime("%d %b %H:%M"), "Cumulative_PnL": round(cum_pnl, 2)})
+            eq_curve.append({"Time": idx, "Cumulative P&L (₹)": round(cum_pnl, 2)})
 
         tot_sig = wins + losses
         win_rate = (wins / tot_sig * 100) if tot_sig > 0 else 0.0
@@ -543,25 +508,9 @@ with tab3:
         m4.metric("Simulated P&L", f"₹{cum_pnl:,.2f}")
 
         if eq_curve:
-            df_eq = pd.DataFrame(eq_curve)
-            fig_eq = go.Figure()
-            fig_eq.add_trace(go.Scatter(
-                x=df_eq["Time"], y=df_eq["Cumulative_PnL"],
-                mode="lines+markers",
-                line=dict(color="#10b981" if cum_pnl >= 0 else "#f43f5e", width=3),
-                fill="tozeroy",
-                fillcolor="rgba(16, 185, 129, 0.12)" if cum_pnl >= 0 else "rgba(244, 63, 94, 0.12)",
-                name="Equity Curve (₹)"
-            ))
-            fig_eq.update_layout(
-                title=f"{ana_sym.replace('.NS', '')} — AI Strategy Profit Growth Curve",
-                height=340,
-                template="plotly_dark",
-                paper_bgcolor="#0b1120",
-                plot_bgcolor="#0f172a",
-                margin=dict(l=10, r=10, t=40, b=10)
-            )
-            st.plotly_chart(fig_eq, use_container_width=True)
+            df_eq = pd.DataFrame(eq_curve).set_index("Time")
+            st.markdown("#### Profit Growth Equity Curve (₹)")
+            st.area_chart(df_eq, color="#10b981" if cum_pnl >= 0 else "#f43f5e")
         else:
             st.warning("Is stock mein pichle 150 candles mein aapke filter ke mutabik signal nahi mila. Sidebar se Min Confidence thoda kam karke check karein.")
 
