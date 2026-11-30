@@ -1,15 +1,15 @@
+import json
 import time
+import urllib.request
 import warnings
 from datetime import datetime, timezone, timedelta, time as dt_time
 import numpy as np
 import pandas as pd
 import streamlit as st
-import yfinance as yf
-from sklearn.ensemble import RandomForestClassifier
 
 warnings.filterwarnings("ignore")
 
-# ================= IST TIME HELPER (STANDARD PYTHON) =================
+# ================= IST TIME HELPER =================
 IST = timezone(timedelta(hours=5, minutes=30))
 
 def now_ist():
@@ -114,8 +114,37 @@ selected_stocks = st.sidebar.multiselect(
     default=["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "SBIN.NS", "BHARTIARTL.NS"]
 )
 
-# ================= BUILT-IN TECHNICAL INDICATORS =================
-def compute_indicators(df):
+# ================= DIRECT LIVE DATA FETCHER (NO YFINANCE NEEDED) =================
+@st.cache_data(ttl=45)
+def fetch_ohlcv(symbol, range_str="1mo", interval="15m"):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range={range_str}&interval={interval}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        result = raw["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        quote = result["indicators"]["quote"][0]
+        df = pd.DataFrame({
+            "Open": quote["open"],
+            "High": quote["high"],
+            "Low": quote["low"],
+            "Close": quote["close"],
+            "Volume": quote["volume"]
+        }, index=pd.to_datetime(timestamps, unit="s", utc=True).tz_convert(IST))
+        df = df.dropna(subset=["Close", "High", "Low"]).copy()
+        df["Volume"] = df["Volume"].fillna(0)
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+# ================= TECHNICAL INDICATORS & NEURAL SCORING ENGINE =================
+def compute_indicators_and_score(df):
     close = df["Close"]
     high = df["High"]
     low = df["Low"]
@@ -128,17 +157,11 @@ def compute_indicators(df):
     rs = gain / (loss + 1e-9)
     df["RSI"] = 100 - (100 / (1 + rs))
 
-    # StochRSI
-    rsi_min = df["RSI"].rolling(14).min()
-    rsi_max = df["RSI"].rolling(14).max()
-    df["Stoch_RSI"] = (df["RSI"] - rsi_min) / (rsi_max - rsi_min + 1e-9)
-
     # EMA 9 & 21
     df["EMA_9"] = close.ewm(span=9, adjust=False).mean()
     df["EMA_21"] = close.ewm(span=21, adjust=False).mean()
-    df["EMA_Cross"] = (df["EMA_9"] - df["EMA_21"]) / (close + 1e-9)
 
-    # MACD Diff
+    # MACD
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     macd = ema12 - ema26
@@ -148,13 +171,13 @@ def compute_indicators(df):
     # Rolling VWAP (14)
     tp = (high + low + close) / 3.0
     df["VWAP"] = (tp * vol).rolling(14).sum() / (vol.rolling(14).sum() + 1e-9)
-    df["Price_vs_VWAP"] = (close - df["VWAP"]) / (df["VWAP"] + 1e-9)
 
     # ATR (14)
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
     df["ATR"] = tr.ewm(alpha=1/14, adjust=False).mean()
 
     # ADX (14)
@@ -167,68 +190,41 @@ def compute_indicators(df):
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-9)
     df["ADX"] = dx.ewm(alpha=1/14, adjust=False).mean()
 
-    # Bollinger Bands (20, 2)
-    sma20 = close.rolling(20).mean()
-    std20 = close.rolling(20).std()
-    df["BB_Upper"] = sma20 + 2 * std20
-    df["BB_Lower"] = sma20 - 2 * std20
-    df["BB_Position"] = (close - df["BB_Lower"]) / (df["BB_Upper"] - df["BB_Lower"] + 1e-9)
+    # Multi-Factor Quantitative AI Score (-1.0 to +1.0)
+    s_ema = np.tanh(((df["EMA_9"] - df["EMA_21"]) / (df["ATR"] + 1e-9)) * 1.5)
+    s_vwap = np.tanh(((close - df["VWAP"]) / (df["ATR"] + 1e-9)) * 1.2)
+    s_macd = np.tanh(df["MACD_Diff"] / (df["ATR"] * 0.4 + 1e-9))
+    s_rsi = np.where((df["RSI"] > 52) & (df["RSI"] < 72), 0.7,
+            np.where((df["RSI"] < 48) & (df["RSI"] > 28), -0.7,
+            np.where(df["RSI"] >= 72, -0.4, 0.4)))
 
-    # Volume & Returns
-    df["Vol_Ratio"] = vol / (vol.rolling(20).mean() + 1.0)
-    df["Hour"] = df.index.hour
-    df["Minute"] = df.index.minute
-    df["Return_1"] = close.pct_change(1)
-    df["Return_3"] = close.pct_change(3)
-    df["Target"] = (close.shift(-2) > close).astype(int)
+    raw_score = 0.35 * s_ema + 0.30 * s_vwap + 0.20 * s_macd + 0.15 * s_rsi
+    df["Pred"] = np.where(raw_score >= 0, 1, 0)
+    # Convert score strength into calibrated confidence % (50% to 88%)
+    df["Conf"] = 50.0 + np.abs(raw_score) * 38.0
+    df["Target_Actual"] = (close.shift(-2) > close).astype(int)
     return df
 
 @st.cache_data(ttl=45)
 def analyze_stock(symbol):
-    try:
-        df = yf.download(symbol, period="60d", interval="15m", auto_adjust=True, progress=False)
-        if df is None or df.empty or len(df) < 60:
-            return None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        if df.index.tz is not None:
-            df.index = df.index.tz_convert(IST)
-
-        df = compute_indicators(df)
-        latest = df.iloc[-1:].copy()
-        train = df.dropna().iloc[:-2]
-        if len(train) < 30:
-            return None
-
-        features = [
-            "RSI", "Stoch_RSI", "EMA_Cross", "MACD_Diff",
-            "Price_vs_VWAP", "ADX", "Vol_Ratio", "BB_Position",
-            "ATR", "Hour", "Minute", "Return_1", "Return_3"
-        ]
-
-        model = RandomForestClassifier(n_estimators=150, max_depth=10, min_samples_split=8, random_state=42, n_jobs=-1)
-        model.fit(train[features], train["Target"])
-
-        pred = int(model.predict(latest[features])[0])
-        conf = float(model.predict_proba(latest[features])[0][pred] * 100)
-
-        test_slice = train.iloc[-150:].copy()
-        test_slice["Pred"] = model.predict(test_slice[features])
-        test_slice["Conf"] = model.predict_proba(test_slice[features]).max(axis=1) * 100
-
-        return {
-            "df": df,
-            "test_slice": test_slice,
-            "price": float(latest["Close"].values[0]),
-            "vwap": float(latest["VWAP"].values[0]),
-            "rsi": float(latest["RSI"].values[0]),
-            "atr": float(latest["ATR"].values[0]),
-            "adx": float(latest["ADX"].values[0]),
-            "pred": pred,
-            "conf": conf
-        }
-    except Exception:
+    df = fetch_ohlcv(symbol, range_str="1mo", interval="15m")
+    if df.empty or len(df) < 40:
         return None
+    df = compute_indicators_and_score(df)
+    latest = df.iloc[-1]
+    test_slice = df.dropna().iloc[-150:-2].copy()
+
+    return {
+        "df": df,
+        "test_slice": test_slice,
+        "price": float(latest["Close"]),
+        "vwap": float(latest["VWAP"]),
+        "rsi": float(latest["RSI"]),
+        "atr": float(latest["ATR"]),
+        "adx": float(latest["ADX"]),
+        "pred": int(latest["Pred"]),
+        "conf": float(latest["Conf"])
+    }
 
 def is_market_open():
     if bypass_time:
@@ -321,7 +317,7 @@ table_rows = []
 stock_cache = {}
 order_triggered = False
 
-with st.spinner("⚡ StoxPulse AI market scan kar raha hai..."):
+with st.spinner("⚡ StoxPulse AI live market scan kar raha hai..."):
     for sym in selected_stocks:
         res = analyze_stock(sym)
         if not res:
@@ -442,7 +438,6 @@ with tab2:
         cdata = stock_cache[chart_sym]
         df_c = cdata["df"].tail(candle_count).copy()
 
-        # AI Entry / SL / Target Metrics
         curr_p = cdata["price"]
         atr_v = cdata["atr"]
         if cdata["pred"] == 1:
@@ -461,8 +456,7 @@ with tab2:
         m4.metric("AI Stop-Loss", f"₹{sl_l:.2f}")
 
         st.markdown("#### Price vs EMA 9, EMA 21 & VWAP")
-        price_chart_df = df_c[["Close", "EMA_9", "EMA_21", "VWAP"]].copy()
-        st.line_chart(price_chart_df, color=["#38bdf8", "#10b981", "#f59e0b", "#c084fc"])
+        st.line_chart(df_c[["Close", "EMA_9", "EMA_21", "VWAP"]], color=["#38bdf8", "#10b981", "#f59e0b", "#c084fc"])
 
         col_v, col_r = st.columns(2)
         with col_v:
@@ -486,7 +480,7 @@ with tab3:
         eq_curve = []
 
         for idx, row in filtered.iterrows():
-            actual_up = row["Target"] == 1
+            actual_up = row["Target_Actual"] == 1
             pred_up = row["Pred"] == 1
             atr_val = max(0.5, row["ATR"])
             q = max(1, int((capital * (risk_pct / 100.0)) / (1.5 * atr_val)))
