@@ -3,10 +3,3 @@ yfinance
 pandas
 numpy
 scikit-learn
-ta
-smartapi-python
-pyotp
-logzero
-websocket-client
-requests
-plotly
